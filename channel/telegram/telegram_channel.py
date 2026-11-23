@@ -32,6 +32,7 @@ from channel.telegram.telegram_message import TelegramMessage
 from common import state_dir
 from common.expired_dict import ExpiredDict
 from common.log import logger
+from common.i18n import t as _t
 from common.markdown_fence import split_markdown
 from common.media_download import MAX_FILE_BYTES, download_to_file, remove_download
 from common.singleton import singleton
@@ -181,6 +182,8 @@ class TelegramChannel(ChatChannel):
                 logger.warning(f"[Telegram] set_my_commands failed: {e}")
 
         # Handlers:
+        # Telegram uses /start to open a conversation, not to manage the daemon.
+        application.add_handler(CommandHandler("start", self._on_start))
         # 1) /cancel uses the fast-path
         application.add_handler(CommandHandler("cancel", self._on_cancel))
         # 2) Normal messages (text + media)
@@ -265,8 +268,30 @@ class TelegramChannel(ChatChannel):
     # Inbound: telegram update -> ChatMessage -> ChatChannel.produce
     # ------------------------------------------------------------------
 
+    def _is_authorized_update(self, update):
+        """Only explicitly allowed users in private chats may control this agent."""
+        user = update.effective_user
+        chat = update.effective_chat
+        allowed = self.cfg("telegram_allowed_user_ids", [])
+        if not user or not chat or chat.type != "private" or not isinstance(allowed, list):
+            return False
+        return str(user.id) in {str(user_id) for user_id in allowed}
+
+    async def _on_start(self, update, _context):
+        """Acknowledge Telegram's start command without invoking the host CLI."""
+        if not self._is_authorized_update(update) or not update.effective_message:
+            return
+        try:
+            await update.effective_message.reply_text(
+                _t("CowAgent 已就绪。请发送消息开始聊天。", "CowAgent is ready. Send me a message to start chatting.")
+            )
+        except Exception as e:
+            logger.error(f"[Telegram] /start reply failed: {e}")
+
     async def _on_cancel(self, update, _context):
         """Fast-path: /cancel calls cancel_session directly without going through agent."""
+        if not self._is_authorized_update(update):
+            return
         try:
             from agent.protocol import get_cancel_registry
             session_id = self._compute_session_id(update)
@@ -295,6 +320,8 @@ class TelegramChannel(ChatChannel):
 
     async def _on_message(self, update, _context):
         """Telegram update entry: parse message -> build ChatMessage -> produce()."""
+        if not self._is_authorized_update(update):
+            return
         try:
             message = update.effective_message
             chat = update.effective_chat

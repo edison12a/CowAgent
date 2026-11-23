@@ -223,6 +223,7 @@ available_setting = {
     "wecom_bot_port": 9892,  # webhook mode: local HTTP server port for the receive-message URL
     # Telegram config
     "telegram_token": "",  # Bot token from @BotFather
+    "telegram_allowed_user_ids": [],  # Numeric Telegram user IDs allowed in private chats; empty denies all
     "telegram_proxy": "",  # Optional HTTP/SOCKS5 proxy, e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080 (empty falls back to env vars)
     "telegram_group_trigger": "mention_or_reply",  # Group trigger: mention_or_reply(@ or reply, recommended) | mention_only(@ only) | all(every message)
     "telegram_register_commands": True,  # Auto-register the BotFather command menu on startup (aligned with web slash commands)
