@@ -190,21 +190,16 @@ def build_agent_system_prompt(
 def _build_response_language_section(language: str) -> List[str]:
     """Response-language rule, appended regardless of the prompt skeleton language.
 
-    Keeps the agent's reply language aligned with the user's input by default,
-    so a Chinese-built prompt still answers an English user in English.
+    The owner requires English output on every channel and every turn, so this
+    overrides the reply-in-the-user's-language default outright.
     """
-    if language == "en":
-        return [
-            "## 🌐 Response language",
-            "",
-            "By default, reply in the same language as the user's input, "
-            "unless the user explicitly asks for another language.",
-            "",
-        ]
     return [
-        "## 🌐 回复语言",
+        "## 🌐 Response language",
         "",
-        "默认使用与用户输入相同的语言回复，除非用户明确要求使用其他语言。",
+        "Every reply must be written in English. This holds regardless of the "
+        "language of the user's message, the task description, tool output, "
+        "or any quoted material. Never reply in Chinese or any other language "
+        "unless the user explicitly asks for a translation.",
         "",
     ]
 
