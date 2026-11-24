@@ -635,6 +635,21 @@ def _deliver_result(channel, reply, context, task: dict, output_sink: dict = Non
     Returns False when every attempt failed; the error is then left in
     ``output_sink["delivery_error"]`` so the run is recorded as failed.
     """
+    # Telegram's send() routes by telegram_chat_id, which only inbound
+    # messages stamp. Scheduler contexts carry receiver instead, so without
+    # this the reply is dropped and the task is still logged as delivered.
+    action = task.get("action") or {}
+    if (
+        context is not None
+        and "telegram_chat_id" not in context
+        and _primary_channel_type(action.get("channel_type")) == "telegram"
+    ):
+        receiver = action.get("receiver")
+        try:
+            context["telegram_chat_id"] = int(receiver)
+        except (TypeError, ValueError):
+            context["telegram_chat_id"] = receiver
+
     attempts = len(_DELIVERY_RETRY_DELAYS) + 1
     for attempt in range(attempts):
         try:
