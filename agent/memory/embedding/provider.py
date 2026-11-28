@@ -239,6 +239,13 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         self.needs_client_truncate = needs_client_truncate
         self.needs_client_normalize = needs_client_normalize
         self.query_instruction = query_instruction or ""
+        # Nomic's retrieval model is asymmetric: documents and queries use
+        # different task prefixes. Apply these only for this model family.
+        self.document_instruction = ""
+        if model.lower().split('/')[-1].startswith("nomic-embed-text"):
+            self.document_instruction = "search_document: "
+            if not self.query_instruction:
+                self.query_instruction = "search_query: "
         self.max_batch_size = max(1, int(max_batch_size or 1))
 
         if not self.api_key or self.api_key in ["", "YOUR API KEY", "YOUR_API_KEY"]:
@@ -324,14 +331,16 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
     def embed(self, text: str) -> List[float]:
         """Generate embedding (treated as document by default)"""
-        result = self._call_api(text)
+        formatted = f"{self.document_instruction}{text}" if self.document_instruction and not _is_blank(text) else text
+        result = self._call_api(formatted)
         return self._post_process(result["data"][0]["embedding"])
 
     def embed_query(self, text: str) -> List[float]:
         """Generate embedding for a query (applies vendor instruction prefix if any)"""
         if self.query_instruction:
             text = f"{self.query_instruction}{text}"
-        return self.embed(text)
+        result = self._call_api(text)
+        return self._post_process(result["data"][0]["embedding"])
 
     def embed_batch(self, texts: List[str]) -> List[List[float]]:
         """Generate embeddings for multiple documents.
@@ -344,7 +353,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         out: List[List[float]] = []
         step = self.max_batch_size
         for i in range(0, len(texts), step):
-            chunk = texts[i:i + step]
+            chunk = [f"{self.document_instruction}{text}" if self.document_instruction and not _is_blank(text) else text
+                     for text in texts[i:i + step]]
             result = self._call_api(chunk)
             items = result["data"]
             if len(items) != len(chunk):
