@@ -41,6 +41,9 @@ from config import conf
 # send() runs on the shared reply thread; a stalled download must not block it.
 _MAX_REMOTE_FILE_SECONDS = 300
 
+# Telegram clears a typing bubble after ~5 s, so refresh it while the agent runs.
+_TYPING_REFRESH_SECONDS = 4.0
+
 # Bot command menu, aligned with Web slash commands.
 # Top-level commands only; sub-commands are entered with a space (e.g. "/skill list").
 TELEGRAM_BOT_COMMANDS = [
@@ -114,17 +117,32 @@ class TelegramChannel(ChatChannel):
 
         def _run_loop():
             asyncio.set_event_loop(self._loop)
-            try:
-                self._loop.run_until_complete(self._async_main(Application, MessageHandler, CommandHandler, filters))
-            except Exception as e:
-                logger.error(f"[Telegram] event loop crashed: {e}", exc_info=True)
-                self.report_startup_error(str(e))
-            finally:
+            backoff = 1.0
+            while not self._stop_event.is_set():
                 try:
-                    self._loop.close()
-                except Exception:
-                    pass
-                logger.info("[Telegram] event loop exited")
+                    self._loop.run_until_complete(
+                        self._async_main(Application, MessageHandler, CommandHandler, filters)
+                    )
+                except Exception as e:
+                    logger.error(f"[Telegram] event loop crashed: {e}", exc_info=True)
+                    self.report_startup_error(str(e))
+                if self._stop_event.is_set():
+                    break
+                # _async_main returned without stop() being called (e.g. get_me
+                # failed on a transient DNS/network error at startup). Retry
+                # instead of closing the loop, which would leave every outbound
+                # send() failing with "Event loop is closed" until a full process
+                # restart.
+                logger.warning(
+                    f"[Telegram] event loop exited unexpectedly; restarting in {backoff:.1f}s"
+                )
+                self._stop_event.wait(backoff)
+                backoff = min(backoff * 2, 30.0)
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+            logger.info("[Telegram] event loop exited")
 
         self._loop_thread = threading.Thread(target=_run_loop, daemon=True, name="telegram-loop")
         self._loop_thread.start()
@@ -197,21 +215,21 @@ class TelegramChannel(ChatChannel):
         # so we only need to keep the noise down (see _quiet_polling_network_errors).
         self._quiet_polling_network_errors()
         logger.info("[Telegram] Starting long polling...")
-        await application.initialize()
-        await application.start()
-        await application.updater.start_polling(
-            drop_pending_updates=True,
-            # Long-poll hold time on the server side; smaller value = reconnect more
-            # often but each hung connection fails faster.
-            timeout=30,
-            # Retry forever on transient get_updates network errors instead of giving up.
-            bootstrap_retries=-1,
-        )
-        self.report_startup_success()
-        logger.info("[Telegram] ✅ Telegram bot ready, polling for updates")
-
-        # Block until stop()
         try:
+            await application.initialize()
+            await application.start()
+            await application.updater.start_polling(
+                drop_pending_updates=True,
+                # Long-poll hold time on the server side; smaller value = reconnect more
+                # often but each hung connection fails faster.
+                timeout=30,
+                # Retry forever on transient get_updates network errors instead of giving up.
+                bootstrap_retries=-1,
+            )
+            self.report_startup_success()
+            logger.info("[Telegram] ✅ Telegram bot ready, polling for updates")
+
+            # Block until stop()
             while not self._stop_event.is_set():
                 await asyncio.sleep(0.5)
         finally:
@@ -420,6 +438,7 @@ class TelegramChannel(ChatChannel):
                 context["receiver"] = str(chat.id)
                 context["telegram_chat_id"] = chat.id
                 context["telegram_reply_to_msg_id"] = message.message_id if is_group else None
+                context["telegram_thread_id"] = message.message_thread_id
                 from agent.team_addressing import stamp_speaker_from_channel
                 stamp_speaker_from_channel(self, context, tg_msg.content)
                 self.produce(context)
@@ -601,6 +620,46 @@ class TelegramChannel(ChatChannel):
         return context
 
     # ------------------------------------------------------------------
+    # Typing indicator
+    # ------------------------------------------------------------------
+
+    def _handle(self, context: Context):
+        """Run the agent turn with a live typing bubble in the chat."""
+        chat_id = context.get("telegram_chat_id")
+        if chat_id is None:
+            return super()._handle(context)
+        stop_typing = self._start_typing(chat_id, context.get("telegram_thread_id"))
+        try:
+            super()._handle(context)
+        finally:
+            stop_typing()
+
+    def _start_typing(self, chat_id, message_thread_id):
+        """Schedule the refresh loop on the bot loop; return a thread-safe stopper."""
+        if self._loop is None or self._bot is None or self._loop.is_closed():
+            return lambda: None
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._typing_loop(chat_id, message_thread_id), self._loop
+            )
+        except RuntimeError as e:
+            logger.debug(f"[Telegram] could not start typing indicator: {e}")
+            return lambda: None
+        return future.cancel
+
+    async def _typing_loop(self, chat_id, message_thread_id):
+        kw = {"message_thread_id": message_thread_id} if message_thread_id else {}
+        try:
+            while True:
+                await self._bot.send_chat_action(chat_id=chat_id, action="typing", **kw)
+                await asyncio.sleep(_TYPING_REFRESH_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # The bubble is a hint; a failed call must never break the turn.
+            logger.debug(f"[Telegram] send_chat_action failed: {e}")
+
+    # ------------------------------------------------------------------
     # Outbound: ChatChannel.send -> Telegram API
     # ------------------------------------------------------------------
 
@@ -630,6 +689,9 @@ class TelegramChannel(ChatChannel):
             future.result(timeout=180)
         except Exception as e:
             logger.error(f"[Telegram] send failed: {e}")
+            # Surface the failure (e.g. "Event loop is closed") so callers can
+            # retry or record a delivery error instead of falsely logging success.
+            raise
         finally:
             remove_download(downloaded)
 
