@@ -326,27 +326,25 @@ def _card_text(item: dict, label: str) -> str:
     return text
 
 
-def _card_rows(item: dict, source: str) -> List[List[dict]]:
-    return [[
-        {"text": "Open listing", "url": item["url"]},
-        {
-            "text": "Save",
-            "verb": "save_listing",
-            "target": item["url"],
-            "payload": {
-                "title": item["title"],
-                "price": item["price"],
-                "url": item["url"],
-                "source": source,
-            },
-        },
-        {
-            "text": "Hide",
-            "verb": "hide_listing",
-            "target": item["url"],
-            "payload": {"key": item["key"], "source": source},
-        },
-    ]]
+def _digest_text(items: List[dict], label: str, total: int) -> str:
+    """One compact digest; the bare URL is the only tap target needed."""
+    lines = [f"{label} — {len(items)} of {total}"]
+    for item in items:
+        facts: List[str] = []
+        if item["price"]:
+            facts.append(item["price"])
+        if item["miles"]:
+            facts.append(f"{item['miles']} mi")
+        if item["location"]:
+            facts.append(item["location"])
+        if item["days"]:
+            facts.append(f"listed {item['days']}")
+        line = f"• {item['title']}"
+        if facts:
+            line += " — " + " · ".join(facts)
+        lines.append(line)
+        lines.append(f"  {item['url']}")
+    return "\n".join(lines)
 
 
 def _log_summary(workspace: Path, source: str, shown: int, total: int,
@@ -382,11 +380,10 @@ class DigestCards(BaseTool):
 
     name: str = "digest_cards"
     description: str = (
-        "Run a daily listing workflow and send Telegram cards for its newest "
-        "export. Each card opens the listing and offers Save (a follow-up task) "
-        "and Hide (never show it again). Sources: realestate, visor, "
-        "lithia_bargain, lithia_rav4. Returns nothing when cards were sent; "
-        "workflow or export failures are returned so they stay visible."
+        "Run a daily listing workflow and send one compact digest with clickable "
+        "listing links. No inline buttons: listings are browse-only. Sources: "
+        "realestate, visor, lithia_bargain, lithia_rav4. Returns nothing when "
+        "the digest was sent; workflow or export failures stay visible."
     )
 
     params: dict = {
@@ -467,39 +464,33 @@ class DigestCards(BaseTool):
         hidden_keys = _hidden_keys(workspace)
         visible = [item for item in items if item["key"] not in hidden_keys]
         hidden = total - len(visible)
+        chosen = visible[:limit]
+        if not chosen:
+            _log_summary(workspace, source, 0, total, hidden)
+            return ToolResult.success("", ext_data={"shown": 0, "total": total,
+                                                    "hidden": hidden})
 
-        shown = 0
-        for item in visible[:limit]:
-            try:
-                result = send_card(
-                    chat_id=chat_id,
-                    text=_card_text(item, label),
-                    rows=_card_rows(item, source),
-                    task_id=TASK_ID,
-                )
-            except Exception as exc:
-                logger.warning(
-                    f"[digest_cards] send failed: {type(exc).__name__}"
-                )
-                _log_summary(workspace, source, shown, total, hidden)
-                return ToolResult.fail(
-                    f"{label} card not sent ({type(exc).__name__})."
-                )
+        try:
+            result = send_card(
+                chat_id=chat_id,
+                text=_digest_text(chosen, label, total),
+                rows=None,
+                task_id=TASK_ID,
+            )
+        except Exception as exc:
+            logger.warning(f"[digest_cards] send failed: {type(exc).__name__}")
+            _log_summary(workspace, source, 0, total, hidden)
+            return ToolResult.fail(f"{label} digest not sent ({type(exc).__name__}).")
 
-            if not isinstance(result, dict) or not result.get("ok"):
-                error = _clip(
-                    result.get("error") if isinstance(result, dict) else "",
-                    200,
-                )
-                logger.warning(
-                    f"[digest_cards] send rejected: {error or 'unknown error'}"
-                )
-                _log_summary(workspace, source, shown, total, hidden)
-                return ToolResult.fail(
-                    f"{label} card not sent: {error or 'unknown error'}"
-                )
-            shown += 1
+        if not isinstance(result, dict) or not result.get("ok"):
+            error = _clip(
+                result.get("error") if isinstance(result, dict) else "", 200
+            )
+            logger.warning(f"[digest_cards] send rejected: {error or 'unknown error'}")
+            _log_summary(workspace, source, 0, total, hidden)
+            return ToolResult.fail(f"{label} digest not sent: {error or 'unknown error'}")
 
+        shown = len(chosen)
         _log_summary(workspace, source, shown, total, hidden)
         return ToolResult.success(
             "", ext_data={"shown": shown, "total": total, "hidden": hidden}

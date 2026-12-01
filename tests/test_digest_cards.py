@@ -135,28 +135,11 @@ def test_realestate_export_becomes_one_actionable_card(workspace, sender):
     assert len(sender.calls) == 1
     card = sender.calls[0]
     assert card["text"] == (
-        "Real estate — 51 Mead St, Rochester, NY 14621\n"
-        "$45,000 · Rochester, NY · listed 7d"
+        "Real estate — 1 of 1\n"
+        "• 51 Mead St, Rochester, NY 14621 — $45,000 · Rochester, NY · listed 7d\n"
+        "  https://example.com/home/1"
     )
-    assert card["rows"] == [[
-        {"text": "Open listing", "url": "https://example.com/home/1"},
-        {
-            "text": "Save", "verb": "save_listing",
-            "target": "https://example.com/home/1",
-            "payload": {
-                "title": "51 Mead St, Rochester, NY 14621",
-                "price": "$45,000",
-                "url": "https://example.com/home/1",
-                "source": "realestate",
-            },
-        },
-        {
-            "text": "Hide", "verb": "hide_listing",
-            "target": "https://example.com/home/1",
-            "payload": {"key": "https://example.com/home/1",
-                        "source": "realestate"},
-        },
-    ]]
+    assert card["rows"] is None
     assert card["task_id"] == "digest_cards"
 
 
@@ -167,8 +150,10 @@ def test_visor_export_parses_year_make_model_miles_and_dealer(workspace, sender)
 
     card = sender.calls[0]
     assert card["text"] == (
-        "Visor deals — 2024 Chevrolet Trax LS\n"
-        "$18,925 · 16,923 mi · Tasca Chrysler Dodge Jeep Ram White Plains · listed 35d"
+        "Visor deals — 1 of 1\n"
+        "• 2024 Chevrolet Trax LS — $18,925 · 16,923 mi · "
+        "Tasca Chrysler Dodge Jeep Ram White Plains · listed 35d\n"
+        "  https://example.com/trax"
     )
 
 
@@ -183,8 +168,10 @@ def test_lithia_export_keeps_its_dollar_and_comma_formatting(workspace, sender):
 
     card = sender.calls[0]
     assert card["text"] == (
-        "Lithia bargain — 2023 Mitsubishi Mirage G4\n"
-        "$7,975 · 76,459 mi · DCH Toyota of Oxnard, Oxnard CA · listed 99d"
+        "Lithia bargain — 1 of 1\n"
+        "• 2023 Mitsubishi Mirage G4 — $7,975 · 76,459 mi · "
+        "DCH Toyota of Oxnard, Oxnard CA · listed 99d\n"
+        "  https://example.com/mirage"
     )
 
 
@@ -197,7 +184,10 @@ def test_limit_caps_cards_but_not_the_logged_total(workspace, sender):
     DigestCards().execute({"source": "realestate", "limit": 2,
                            "run_workflow": False})
 
-    assert len(sender.calls) == 2
+    assert len(sender.calls) == 1
+    assert "1 Main St" in sender.calls[0]["text"]
+    assert "2 Main St" in sender.calls[0]["text"]
+    assert "3 Main St" not in sender.calls[0]["text"]
     records = daily_log(workspace)
     assert len(records) == 1
     assert records[0]["task"] == "digest_cards"
@@ -216,7 +206,9 @@ def test_default_limit_is_three_cards(workspace, sender):
 
     DigestCards().execute({"source": "realestate", "run_workflow": False})
 
-    assert len(sender.calls) == 3
+    assert len(sender.calls) == 1
+    text = sender.calls[0]["text"]
+    assert text.count("• ") == 3
     assert daily_log(workspace)[0]["total"] == 4
 
 
@@ -342,7 +334,7 @@ def test_send_failure_is_reported(workspace, sender):
                                     "run_workflow": False})
 
     assert result.status == "error"
-    assert "Real estate card not sent" in result.result
+    assert "Real estate digest not sent" in result.result
     assert "chat not found" in result.result
 
 
