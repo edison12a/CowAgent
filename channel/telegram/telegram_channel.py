@@ -29,7 +29,7 @@ from channel.chat_channel import ChatChannel, check_prefix
 from channel.chat_message import safe_filename
 from channel.telegram.telegram_markdown import CAPTION_LIMIT, to_telegram_html
 from channel.telegram.telegram_message import TelegramMessage
-from common import state_dir
+from common import action_registry, state_dir
 from common.expired_dict import ExpiredDict
 from common.log import logger
 from common.i18n import t as _t
@@ -43,6 +43,10 @@ _MAX_REMOTE_FILE_SECONDS = 300
 
 # Telegram clears a typing bubble after ~5 s, so refresh it while the agent runs.
 _TYPING_REFRESH_SECONDS = 4.0
+
+# callback_data is "v1:" plus a 24-character registry token (27 bytes). The
+# handler validates this shape before it touches the registry.
+_ACTION_CALLBACK_RE = re.compile(r"^v1:([A-Za-z0-9_-]{20,64})$")
 
 # Bot command menu, aligned with Web slash commands.
 # Top-level commands only; sub-commands are entered with a space (e.g. "/skill list").
@@ -100,6 +104,7 @@ class TelegramChannel(ChatChannel):
                 Application,
                 MessageHandler,
                 CommandHandler,
+                CallbackQueryHandler,
                 filters,
             )
         except ImportError:
@@ -121,7 +126,10 @@ class TelegramChannel(ChatChannel):
             while not self._stop_event.is_set():
                 try:
                     self._loop.run_until_complete(
-                        self._async_main(Application, MessageHandler, CommandHandler, filters)
+                        self._async_main(
+                            Application, MessageHandler, CommandHandler,
+                            CallbackQueryHandler, filters,
+                        )
                     )
                 except Exception as e:
                     logger.error(f"[Telegram] event loop crashed: {e}", exc_info=True)
@@ -150,7 +158,8 @@ class TelegramChannel(ChatChannel):
         # behaviour (startup is a blocking call).
         self._loop_thread.join()
 
-    async def _async_main(self, Application, MessageHandler, CommandHandler, filters):
+    async def _async_main(self, Application, MessageHandler, CommandHandler,
+                          CallbackQueryHandler, filters):
         """Build Application, register handlers, and run polling."""
         builder = Application.builder().token(self.bot_token)
 
@@ -208,6 +217,11 @@ class TelegramChannel(ChatChannel):
         application.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, self._on_message))
         # 3) Other slash commands are forwarded as plain text for the agent to handle
         application.add_handler(MessageHandler(filters.COMMAND, self._on_command_passthrough))
+        # 4) Card buttons. Only the v1 token format reaches the handler; the
+        # keyboard itself was built by channel.telegram.telegram_actions.
+        application.add_handler(
+            CallbackQueryHandler(self._on_callback_query, pattern=r"^v1:")
+        )
 
         # Start polling. drop_pending_updates avoids replaying backlog after restart.
         # Transient "Server disconnected" / RemoteProtocolError during get_updates
@@ -335,6 +349,134 @@ class TelegramChannel(ChatChannel):
     async def _on_command_passthrough(self, update, _context):
         """All non-/cancel commands fall through to plain message handling."""
         await self._on_message(update, _context)
+
+    # ------------------------------------------------------------------
+    # Card buttons: callback_query -> registry -> one tool call -> edit in place
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _card_with(card_text: str, footer: str) -> str:
+        # The result must fit one edited message even when the card was at the
+        # registry's limit; Telegram rejects >4096 characters outright.
+        block = f"\n\n{footer}"
+        limit = 4096 - len(block)
+        if len(card_text) > limit:
+            card_text = card_text[: max(0, limit - 1)] + "…"
+        return f"{card_text}{block}" if card_text else footer
+
+    @staticmethod
+    def _retry_markup(token: str):
+        """One Retry button, reusing the same token the failed card carried."""
+        try:
+            from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+            return InlineKeyboardMarkup([[
+                InlineKeyboardButton("Retry", callback_data=f"v1:{token}")
+            ]])
+        except Exception as exc:
+            logger.warning(f"[Telegram] could not build retry markup: {type(exc).__name__}")
+            return None
+
+    async def _edit_callback_card(self, query, text: str, markup):
+        """Edit the card that owns this button; never sends a second message."""
+        try:
+            await query.edit_message_text(text=text, reply_markup=markup)
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():
+                logger.debug("[Telegram] card edit skipped: message is not modified")
+            else:
+                logger.warning(
+                    f"[Telegram] card edit failed: {type(exc).__name__}: {exc}"
+                )
+
+    async def _on_callback_query(self, update, _context):
+        """Run the action behind a tapped card button and edit that card.
+
+        The token is claimed atomically, so two taps -- or two processes --
+        cannot both execute. The outcome replaces the keyboard: success strips
+        it, failure offers a single Retry that reuses the now-reopened token.
+        Nothing here calls ``channel.send``: doing so from the event-loop
+        thread deadlocks, and the reply belongs on the original message anyway.
+        """
+        query = getattr(update, "callback_query", None)
+        if query is None:
+            return
+        # Answer first: Telegram shows a spinner until this lands.
+        try:
+            await query.answer()
+        except Exception as exc:
+            logger.debug(f"[Telegram] callback answer failed: {type(exc).__name__}")
+
+        if not self._is_authorized_update(update):
+            logger.warning("[Telegram] card tap from an unauthorized sender ignored")
+            return
+
+        message = getattr(query, "message", None)
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        message_id = getattr(message, "message_id", None)
+        data = getattr(query, "data", "")
+        match = _ACTION_CALLBACK_RE.fullmatch(data) if isinstance(data, str) else None
+        if match is None or chat_id is None or message_id is None:
+            logger.warning("[Telegram] malformed card callback ignored")
+            return
+
+        token = match.group(1)
+        row = action_registry.get_action(token)
+        if row is None:
+            await self._edit_callback_card(query, "Already handled.", None)
+            return
+        # A token belongs to one card. Anything else is a crafted or stale tap.
+        if (int(row.get("chat_id") or 0) != int(chat_id)
+                or int(row.get("message_id") or 0) != int(message_id)):
+            logger.warning("[Telegram] card token does not belong to this message")
+            return
+
+        card_text = str(row.get("card_text") or "")
+        claimed = action_registry.begin_action(token)
+        if claimed is None:
+            current = action_registry.get_action(token)
+            state = (current or row).get("state")
+            if state == "running":
+                try:
+                    await query.answer("Working…")
+                except Exception:
+                    pass
+                return
+            await self._edit_callback_card(
+                query, self._card_with(card_text, "Already handled."), None
+            )
+            return
+
+        from agent.tools.cards.actions import run_action
+        try:
+            ok, outcome, extra = await asyncio.to_thread(run_action, claimed)
+        except Exception as exc:
+            # run_action promises not to raise; if it ever does, still finish the
+            # row so the token cannot stay "running" forever.
+            logger.warning(f"[Telegram] card action crashed: {type(exc).__name__}")
+            ok, outcome, extra = False, "Action failed.", None
+        if ok:
+            action_registry.finish_action(token, "done", outcome)
+            append = ""
+            if isinstance(extra, dict):
+                append = str(extra.get("append_text") or "").strip()
+            if append:
+                detail = f"{card_text}\n\n{append}\n\nOpened ✓"
+                await self._edit_callback_card(query, detail[:4000], None)
+                return
+            await self._edit_callback_card(
+                query,
+                self._card_with(card_text, f"Selected: {outcome} ✓"),
+                None,
+            )
+            return
+
+        action_registry.finish_action(token, "failed", outcome)
+        markup = None
+        if action_registry.reset_action(token):
+            markup = self._retry_markup(token)
+        await self._edit_callback_card(
+            query, self._card_with(card_text, f"⚠️ {outcome}"), markup
+        )
 
     async def _on_message(self, update, _context):
         """Telegram update entry: parse message -> build ChatMessage -> produce()."""

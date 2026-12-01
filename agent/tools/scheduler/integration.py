@@ -1222,7 +1222,14 @@ def _execute_tool_call(
             return True
 
         from agent.tools.tool_manager import ToolManager
-        tool = ToolManager().create_tool(tool_name)
+        manager = ToolManager()
+        tool = manager.create_tool(tool_name)
+        if not tool:
+            # A scheduled tool_call can run before any agent turn has
+            # initialized this workspace's manager. Load built-ins (and the
+            # idempotent MCP set) once, then retry.
+            manager.load_tools()
+            tool = manager.create_tool(tool_name)
         if not tool:
             logger.error(f"[Scheduler] Task {task['id']}: Tool '{tool_name}' not found")
             return True
@@ -1232,6 +1239,14 @@ def _execute_tool_call(
         content = result.result if hasattr(result, 'result') else str(result)
         if result_prefix:
             content = f"{result_prefix}\n\n{content}"
+
+        if _is_empty_scheduled_content(content):
+            # Card tools and other deterministic jobs do their own delivery and
+            # return no text on success. Empty is a valid outcome; send nothing.
+            logger.info(
+                f"[Scheduler] Task {task['id']}: tool produced no content, nothing to send"
+            )
+            return True
 
         context = Context(ContextType.TEXT, content)
         context["receiver"] = receiver

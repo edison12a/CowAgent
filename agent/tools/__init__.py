@@ -9,6 +9,11 @@ from agent.tools.edit.edit import Edit
 from agent.tools.bash.bash import Bash
 from agent.tools.ls.ls import Ls
 from agent.tools.send.send import Send
+from agent.tools.cards.send_action_card import SendActionCard
+from agent.tools.cards.maintenance_cards import MaintenanceCards
+from agent.tools.cards.agenda_cards import AgendaCards
+from agent.tools.cards.email_triage_cards import EmailTriageCards
+from agent.tools.cards.turo_cards import TuroCards
 from agent.tools.search_files.search_files import SearchFiles
 
 from agent.tools.current_time.current_time import TimeTool
@@ -157,6 +162,11 @@ __all__ = [
     'Bash',
     'Ls',
     'Send',
+    'SendActionCard',
+    'MaintenanceCards',
+    'AgendaCards',
+    'EmailTriageCards',
+    'TuroCards',
     'SearchFiles',
     'MemorySearchTool',
     'MemoryGetTool',
