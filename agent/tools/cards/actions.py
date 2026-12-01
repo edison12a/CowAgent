@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+from common.atomic_write import write_json_atomic
 from common.log import logger
 from config import conf
 
@@ -257,6 +258,81 @@ def _mail_task(row: dict):
     return True, outcome, data, ""
 
 
+def _workspace() -> Path:
+    root = str(conf().get("agent_workspace") or "~/cow")
+    return Path(root).expanduser()
+
+
+def _hidden_path() -> Path:
+    return _workspace() / "system" / "digest_hidden.json"
+
+
+def _load_hidden(path: Path) -> dict:
+    """Read the hidden-key file, tolerating a missing or damaged one."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    listed = raw.get("keys")
+    keys = list(listed) if isinstance(listed, list) else []
+    previous = raw.get("hidden")
+    if isinstance(previous, dict):
+        keys.extend(previous.keys())
+
+    merged = []
+    for key in keys:
+        text = str(key or "").strip()
+        if text and text not in merged:
+            merged.append(text)
+    return {"version": 1, "keys": merged}
+
+
+def _save_listing(row: dict):
+    """Turn a listing into one deduped follow-up task."""
+    payload = _payload_dict(row)
+    url = str(payload.get("url") or row.get("target") or "").strip()
+    raw_title = payload.get("title") or payload.get("name") or url or "listing"
+    title = _clip(f"Follow up: {raw_title}", 200)
+    price = _clip(payload.get("price"), 40)
+    source = _clip(payload.get("source"), 40)
+    description = _clip(
+        " · ".join(part for part in (source, price, url) if part), 1000
+    )
+    args = {"title": title, "description": description, "dedupe": True}
+    ok, data, error = _call_tool("task_add", args)
+    if not ok:
+        return False, "", data, error
+    task_id = _find_task_id(data)
+    outcome = f"Saved as task #{task_id}" if task_id else "Saved as task"
+    return True, outcome, data, ""
+
+
+def _hide_listing(row: dict):
+    """Merge one stable listing key into the hidden list, atomically."""
+    payload = _payload_dict(row)
+    key = str(
+        payload.get("key") or payload.get("url") or row.get("target") or ""
+    ).strip()
+    if not key:
+        raise ValueError("listing key is missing")
+    if len(key) > 2000:
+        raise ValueError("listing key is too long")
+
+    path = _hidden_path()
+    data = _load_hidden(path)
+    if key not in data["keys"]:
+        data["keys"].append(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(path, data)
+    # write_json_atomic keeps an existing file's mode; a new file follows the
+    # umask, so pin the hidden list private either way.
+    os.chmod(path, 0o600)
+    return True, "Hidden", {"key": key}, ""
+
+
 def _mail_open(row: dict):
     message_id = _require_mail_id(row)
     ok, data, error = _call_tool("mail_thread", {"message_id": message_id})
@@ -305,6 +381,10 @@ def run_action(row: dict) -> tuple:
             ok, outcome, data, error = _mail_archive(row)
         elif verb == "mail_task":
             ok, outcome, data, error = _mail_task(row)
+        elif verb == "save_listing":
+            ok, outcome, data, error = _save_listing(row)
+        elif verb == "hide_listing":
+            ok, outcome, data, error = _hide_listing(row)
         elif verb == "approval_approve":
             ok, outcome, data, error = _approval(row, "approve", "Approved")
         elif verb == "approval_reject":

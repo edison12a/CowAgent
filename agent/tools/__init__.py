@@ -14,6 +14,7 @@ from agent.tools.cards.maintenance_cards import MaintenanceCards
 from agent.tools.cards.agenda_cards import AgendaCards
 from agent.tools.cards.email_triage_cards import EmailTriageCards
 from agent.tools.cards.turo_cards import TuroCards
+from agent.tools.cards.digest_cards import DigestCards
 from agent.tools.search_files.search_files import SearchFiles
 
 from agent.tools.current_time.current_time import TimeTool
@@ -167,6 +168,7 @@ __all__ = [
     'AgendaCards',
     'EmailTriageCards',
     'TuroCards',
+    'DigestCards',
     'SearchFiles',
     'MemorySearchTool',
     'MemoryGetTool',
