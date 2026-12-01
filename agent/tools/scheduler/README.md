@@ -62,6 +62,21 @@ Agent: [调用 scheduler 工具]
 
 **注意：** 如果要使用 skills（如 bocha-search），需要通过 `bash` 工具调用 skill 脚本
 
+#### 1.3 静默模式与条件静默 (`silent` / `silent_marker`)
+
+- `silent: true`：任务照常执行，但不推送结果，仅用于纯副作用任务（如刷新令牌、轮转日志）。
+- `silent_marker`（仅 `agent_task`）：任务自己配置的一个标记串。当 Agent 的最终回复包含该标记时，调度器丢弃本次投递并记录一次成功执行；回复不含标记时正常推送。任务描述中要明确要求 Agent「无事可报时在回复中输出该标记」，例如当前线上约定的 `[[NO_NOTIFY]]`。与 `silent` 不同，它让同一条任务在有事时推送、无事时保持安静。
+
+```json
+"action": {
+  "type": "agent_task",
+  "task_description": "检查未读邮件；没有需要处理的内容时在回复末尾输出 [[NO_NOTIFY]]",
+  "silent_marker": "[[NO_NOTIFY]]",
+  "receiver": "user-1",
+  "channel_type": "telegram"
+}
+```
+
 ### 2. 支持的调度类型
 
 #### Cron 表达式 (`cron`)

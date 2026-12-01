@@ -1057,6 +1057,21 @@ def _execute_agent_task(
                 )
                 return True
 
+            # A per-task token the agent emits when it has nothing to report.
+            # The run still counts as successful, but this occurrence is not
+            # delivered and no channel is resolved.
+            silent_marker = action.get("silent_marker")
+            if (
+                isinstance(silent_marker, str)
+                and silent_marker
+                and isinstance(reply.content, str)
+                and silent_marker in reply.content
+            ):
+                logger.info(
+                    f"[Scheduler] Task {task['id']}: delivery suppressed by silent marker"
+                )
+                return True
+
             if action.get("silent", False):
                 logger.info(
                     f"[Scheduler] Task {task['id']} executed successfully in silent mode"

@@ -35,6 +35,19 @@ class _AgentBridge:
 
 
 class TestSchedulerSilentMode(unittest.TestCase):
+    def _task(self, **action):
+        return {
+            "id": "task-1",
+            "action": {
+                "type": "agent_task",
+                "task_description": "triage the inbox",
+                "receiver": "user-1",
+                "is_group": False,
+                "channel_type": "web",
+                **action,
+            },
+        }
+
     def test_schema_exposes_silent_for_agent_tasks(self):
         silent = SchedulerTool.params["properties"]["silent"]
 
@@ -86,6 +99,84 @@ class TestSchedulerSilentMode(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(len(bridge.calls), 1)
         create_channel.assert_not_called()
+
+    def test_present_silent_marker_suppresses_delivery(self):
+        bridge = _AgentBridge("0 checked, nothing urgent\n[[NO_NOTIFY]]")
+        task = self._task(silent_marker="[[NO_NOTIFY]]")
+
+        with patch(
+            "agent.tools.scheduler.integration._resolve_delivery_channel"
+        ) as resolve, patch(
+            "agent.tools.scheduler.integration._deliver_result", return_value=True
+        ) as deliver:
+            result = _execute_agent_task(task, bridge)
+
+        self.assertTrue(result)
+        deliver.assert_not_called()
+        resolve.assert_not_called()
+        self.assertEqual(len(bridge.calls), 1)
+
+    def test_absent_silent_marker_delivers_once(self):
+        sentinel = object()
+        bridge = _AgentBridge("3 urgent emails")
+        task = self._task(silent_marker="[[NO_NOTIFY]]")
+
+        with patch(
+            "agent.tools.scheduler.integration._resolve_delivery_channel",
+            return_value=sentinel,
+        ) as resolve, patch(
+            "agent.tools.scheduler.integration._deliver_result", return_value=True
+        ) as deliver:
+            result = _execute_agent_task(task, bridge)
+
+        self.assertTrue(result)
+        resolve.assert_called_once()
+        deliver.assert_called_once()
+        self.assertIs(deliver.call_args.args[0], sentinel)
+        self.assertEqual(deliver.call_args.args[1].content, "3 urgent emails")
+
+    def test_empty_or_non_string_silent_marker_is_ignored(self):
+        for marker in ("", None, 0, False, ["[[NO_NOTIFY]]"], {"token": "[[NO_NOTIFY]]"}):
+            with self.subTest(marker=marker):
+                sentinel = object()
+                bridge = _AgentBridge("report [[NO_NOTIFY]]")
+                task = self._task(silent_marker=marker)
+
+                with patch(
+                    "agent.tools.scheduler.integration._resolve_delivery_channel",
+                    return_value=sentinel,
+                ), patch(
+                    "agent.tools.scheduler.integration._deliver_result",
+                    return_value=True,
+                ) as deliver:
+                    result = _execute_agent_task(task, bridge)
+
+                self.assertTrue(result)
+                deliver.assert_called_once()
+
+    def test_marker_only_in_stored_task_delivers_normally(self):
+        sentinel = object()
+        bridge = _AgentBridge("3 urgent emails")
+        task = self._task(
+            task_description=(
+                "triage the inbox; append [[NO_NOTIFY]] only when there is "
+                "nothing to report"
+            ),
+            silent_marker="[[NO_NOTIFY]]",
+        )
+
+        with patch(
+            "agent.tools.scheduler.integration._resolve_delivery_channel",
+            return_value=sentinel,
+        ), patch(
+            "agent.tools.scheduler.integration._deliver_result", return_value=True
+        ) as deliver:
+            result = _execute_agent_task(task, bridge)
+
+        self.assertTrue(result)
+        deliver.assert_called_once()
+        self.assertIs(deliver.call_args.args[0], sentinel)
+        self.assertEqual(deliver.call_args.args[1].content, "3 urgent emails")
 
 
 if __name__ == "__main__":
